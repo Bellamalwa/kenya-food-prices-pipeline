@@ -12,8 +12,8 @@ Environment variables:
     POSTGRES_USER     required
     POSTGRES_PASSWORD required
     KAFKA_BROKER      default: localhost:9092
-    BATCH_SIZE        rows to buffer before flushing; default: 50
-    BATCH_TIMEOUT     seconds before a partial buffer is flushed; default: 5
+    SINK_BATCH_SIZE     rows to buffer before flushing; default: 50
+    SINK_BATCH_TIMEOUT  seconds before a partial buffer is flushed; default: 5
 """
 import json
 import os
@@ -30,8 +30,8 @@ load_dotenv()
 
 TOPIC = "food-prices"
 KAFKA_BROKER = os.getenv("KAFKA_BROKER", "localhost:9092")
-BATCH_SIZE = int(os.getenv("BATCH_SIZE", "50"))
-BATCH_TIMEOUT_SECONDS = int(os.getenv("BATCH_TIMEOUT", "5"))
+SINK_BATCH_SIZE = int(os.getenv("SINK_BATCH_SIZE", "50"))
+SINK_BATCH_TIMEOUT_SECONDS = int(os.getenv("SINK_BATCH_TIMEOUT", "5"))
 
 DSN = (
     f"host={os.getenv('POSTGRES_HOST', 'localhost')} "
@@ -109,11 +109,12 @@ def main() -> None:
             buffer.append(
                 (event["commodity"], event["price"], event["timestamp"])
             )
-            if len(buffer) >= BATCH_SIZE or (
+            if len(buffer) >= SINK_BATCH_SIZE or (
                 time.time() - last_flush
-            ) >= BATCH_TIMEOUT_SECONDS:
+            ) >= SINK_BATCH_TIMEOUT_SECONDS:
                 flush()
                 consumer.commit()
+            
     finally:
         flush()
         consumer.commit()
