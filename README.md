@@ -6,7 +6,7 @@
 
 Built for households budgeting for staples and for food security analysts tracking affordability.
 
-Technically: a reproducible batch data pipeline that loads World Food Programme (WFP) retail food price data for Kenya into PostgreSQL and produces analysis-ready trend and volatility tables. The repository also contains a research paper (paper/paper.md) analyzing four staple commodities (maize, dry beans, rice, sugar) from 2021 to 2026.
+Technically: a reproducible batch + streaming pipeline. Batch: loads World Food Programme (WFP) retail food price data for Kenya into PostgreSQL and produces analysis-ready trend and volatility tables. Streaming: a Kafka producer/consumer path for real-time price events.
 
 ## 🔍 What it answers
 
@@ -59,7 +59,9 @@ docker compose exec db psql -U foodprices_user -d kenya_food_prices \
   -c "SELECT COUNT(*) FROM food_prices;" 
 ```
 
-Expected: 29298 rows, If you see 0, the seed didn't run. Check:
+Expected: 29298 rows.
+
+If you see 0, the seed didn't run. Check:
 
 ```bash
 docker compose logs db | grep -i error 
@@ -98,6 +100,40 @@ The pipeline runs in four stages, orchestrated by make pipeline:
 - Transformation — transform/02_aggregate.sql builds two analysis tables: quarterly_trends (per-commodity quarterly averages) and commodity_volatility (coefficient of variation per commodity, full period and shock-excluded).
 - Serving — serve/export_summary.py exports both tables to timestamped CSVs in output/.
 
+## Streaming (Kafka)
+
+Alongside the batch pipeline, the repo includes a Kafka path for streaming price events into Postgres. It is a separate data path from the batch load — its own topic, its own table (`streamed_prices`), its own delivery guarantees.
+
+**Components:**
+
+- `kafka/producer.py` — emits price events for maize, rice, and sugar to the `food-prices` topic. Prices are drawn from realistic KES ranges grounded in `clean_food_prices` (the batch pipeline's WFP data).
+- `kafka/consumer.py` — a debug monitor. Subscribes to `food-prices`, prints each event, and reports per-commodity totals on exit.
+- `kafka/sink_consumer.py` — the production path. Buffers events and writes them to `streamed_prices` in batches.
+- `docker-compose.kafka.yml` — Kafka + Zookeeper stack, separate from the Postgres compose file.
+
+**Delivery guarantees:**
+
+The sink is **at-least-once**: Kafka offsets are committed only after the Postgres transaction commits. If Postgres fails after Kafka committed, messages are lost; if Postgres commits and Kafka's offset commit fails, the same events replay. To make replays safe, `streamed_prices` has a UNIQUE constraint on `(commodity, event_time)` and the sink uses `INSERT ... ON CONFLICT DO NOTHING`, so re-processing the same event is idempotent.
+
+**Run it:**
+
+```bash
+# Start Kafka (separate compose file from Postgres)
+docker compose -f docker-compose.kafka.yml up -d
+
+# In three terminals:
+python kafka/producer.py        # continuous by default
+python kafka/consumer.py        # debug monitor
+python kafka/sink_consumer.py   # writes to streamed_prices
+```
+
+| Env var | Default | Applies to |
+|---------|---------|------------|
+| `BATCH_SIZE` | `0` (forever) | producer — set to N to send N events and stop |
+| `KAFKA_BROKER` | `localhost:9092` | all three |
+| `SINK_BATCH_SIZE` | `50` | sink — rows to buffer before flushing |
+| `SINK_BATCH_TIMEOUT` | `5` | sink — seconds before a partial buffer flushes |
+
 ## Running the pipeline
 
 ```bash
@@ -123,11 +159,12 @@ Outputs:
 - Logged — ./run_pipeline.sh writes per-run logs to logs/.
 - Can be scheduled — ops/crontab.example provides a template for daily execution; installing it is a manual step.
 
-
 ## Project structure
 
 ```text
+kenya-food-prices-pipeline/
 ├── docker-compose.yml              # Postgres service
+├── docker-compose.kafka.yml        # Kafka + Zookeeper stack
 ├── Makefile                        # pipeline / test / clean targets
 ├── run_pipeline.sh                 # pipeline wrapper with logging
 ├── requirements.txt                # Python dependencies
@@ -135,12 +172,21 @@ Outputs:
 ├── .env.example                    # Environment template
 ├── init-scripts/
 │   ├── 01-schema.sql               # Table definitions (runs once)
-│   └── 02-seed.sql                 # CSV loader (runs once)
+│   ├── 02-seed.sql                 # CSV loader (runs once)
+│   └── 03_streamed_prices.sql      # Kafka sink table (runs once)
 ├── transform/
 │   ├── 01_clean.sql                # Creates clean_food_prices
 │   └── 02_aggregate.sql            # Creates analysis tables
 ├── serve/
 │   └── export_summary.py           # Exports tables to CSV
+├── analysis/                       # Ad-hoc analysis queries (not part of make pipeline)
+│   ├── 01_profile.sql              # Data profiling queries
+│   ├── 02_trend_by_quarter.sql     # Quarterly trend analysis
+│   └── 03_volatility_by_commodity.sql  # Volatility by commodity
+├── kafka/
+│   ├── producer.py                 # Emits price events to food-prices topic
+│   ├── consumer.py                 # Debug monitor
+│   └── sink_consumer.py            # Writes events to streamed_prices
 ├── tests/
 │   └── test_pipeline.sql           # 6 data quality assertions
 ├── ops/
@@ -158,7 +204,7 @@ Outputs:
 └── DATA_NOTES.md                   # Data profiling observations
 ```
 
-Note: init-scripts/ only runs on the first container startup, when the pgdata volume is empty. To re-run them, use docker compose down -v.
+Note: `init-scripts/` only runs on the first container startup, when the `pgdata` volume is empty. To re-run them, use `docker compose down -v`.
 
 ## Data source
 
