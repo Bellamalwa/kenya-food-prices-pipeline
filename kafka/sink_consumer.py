@@ -1,8 +1,19 @@
 """Consume price events from Kafka and write them to Postgres.
 
-Guarantee: at-least-once. Kafka offsets are committed only after the
-Postgres transaction commits. Duplicates are possible on crash/restart;
-the INSERT ... ON CONFLICT clause makes replays idempotent.
+Delivery guarantee: at-least-once. Kafka offsets are committed only
+after the Postgres transaction commits. Duplicates are possible on
+crash/restart; the INSERT ... ON CONFLICT clause makes replays
+idempotent.
+
+Environment variables:
+    POSTGRES_HOST     default: localhost
+    POSTGRES_PORT     default: 5432
+    POSTGRES_DB       required
+    POSTGRES_USER     required
+    POSTGRES_PASSWORD required
+    KAFKA_BROKER      default: localhost:9092
+    BATCH_SIZE        rows to buffer before flushing; default: 50
+    BATCH_TIMEOUT     seconds before a partial buffer is flushed; default: 5
 """
 import json
 import os
@@ -12,16 +23,19 @@ import time
 
 import psycopg2
 from kafka import KafkaConsumer
+from kafka.serializer import Deserializer
 from dotenv import load_dotenv
 
 load_dotenv()
 
 TOPIC = "food-prices"
-BATCH_SIZE = 50
-BATCH_TIMEOUT_SECONDS = 5
+KAFKA_BROKER = os.getenv("KAFKA_BROKER", "localhost:9092")
+BATCH_SIZE = int(os.getenv("BATCH_SIZE", "50"))
+BATCH_TIMEOUT_SECONDS = int(os.getenv("BATCH_TIMEOUT", "5"))
 
 DSN = (
-    f"host=localhost port={os.getenv('POSTGRES_PORT', 5432)} "
+    f"host={os.getenv('POSTGRES_HOST', 'localhost')} "
+    f"port={os.getenv('POSTGRES_PORT', '5432')} "
     f"dbname={os.getenv('POSTGRES_DB')} "
     f"user={os.getenv('POSTGRES_USER')} "
     f"password={os.getenv('POSTGRES_PASSWORD')}"
@@ -34,20 +48,25 @@ ON CONFLICT (commodity, event_time) DO NOTHING;
 """
 
 
+class JSONDeserializer(Deserializer):
+    def deserialize(self, topic, data):
+        return json.loads(data.decode("utf-8"))
+
+
 def connect_db():
     conn = psycopg2.connect(DSN)
     conn.autocommit = False
     return conn
 
 
-def main():
+def main() -> None:
     consumer = KafkaConsumer(
         TOPIC,
-        bootstrap_servers=["localhost:9092"],
+        bootstrap_servers=[KAFKA_BROKER],
         auto_offset_reset="earliest",
         enable_auto_commit=False,
         group_id="price-sink",
-        value_deserializer=lambda v: json.loads(v.decode("utf-8")),
+        value_deserializer=JSONDeserializer(),
     )
 
     print(f"Sinking '{TOPIC}' to Postgres. Ctrl+C to stop.")
@@ -56,15 +75,17 @@ def main():
 
     buffer = []
     last_flush = time.time()
+    inserted = 0
 
     def flush():
-        nonlocal buffer, last_flush
+        nonlocal buffer, last_flush, inserted
         if not buffer:
             return
         try:
             cur.executemany(INSERT_SQL, buffer)
             conn.commit()
-            print(f"Flushed {len(buffer)} rows.")
+            inserted += len(buffer)
+            print(f"Flushed {len(buffer)} rows (total {inserted}).")
             buffer = []
             last_flush = time.time()
         except Exception:
